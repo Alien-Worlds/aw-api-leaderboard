@@ -72,7 +72,7 @@ export const startArchive = async (config: LeaderboardApiConfig) => {
 
       if (resultMonthly.isFailure) {
         log(
-          `An error occured during weekly leaderboard archival. `,
+          `An error occured during monthly leaderboard archival. `,
           resultMonthly.failure.error
         );
       }
