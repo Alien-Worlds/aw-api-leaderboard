@@ -1,6 +1,6 @@
-import { BulkUpdateOperationsError, MongoSource, isDuplicateError } from '@alien-worlds/aw-storage-mongodb';
+import { MongoSource, isDuplicateError } from '@alien-worlds/aw-storage-mongodb';
 /* eslint-disable @typescript-eslint/no-unused-vars */
-import { Failure, Result, log } from '@alien-worlds/aw-core';
+import { DataSourceError, Failure, Result, log } from '@alien-worlds/aw-core';
 import { LeaderboardArchiveMongoSource, LeaderboardRankingsRedisSource, LeaderboardSnapshotMongoSource, LeaderboardSort } from '@alien-worlds/aw-api-common-leaderboard';
 
 import { RedisSource } from '@alien-worlds/aw-storage-redis';
@@ -197,6 +197,48 @@ export const removeSnapshotMigrationCollection = async (
   );
 };
 
+/**
+ * True when every write error of a failed bulk insert is a duplicate key error
+ * (E11000), which means the rows involved are already in the collection.
+ */
+const isOnlyDuplicateErrors = (error: unknown): boolean => {
+  if (!(error instanceof DataSourceError) || error.type !== 'duplicate') {
+    return false;
+  }
+  const writeErrors: { code?: number }[] | undefined = (
+    error.error as { writeErrors?: { code?: number }[] }
+  )?.writeErrors;
+
+  return (
+    isDuplicateError(error.error) &&
+    (!Array.isArray(writeErrors) ||
+      writeErrors.every(writeError => writeError.code === 11000))
+  );
+};
+
+/**
+ * Inserts documents into the archive and tolerates rows that are already there.
+ *
+ * The insert is unordered. With an ordered insert the first duplicate stops the whole
+ * batch, so every row after it would be skipped and then dropped from the snapshot
+ * without ever being archived. Duplicates are safe to skip because an archived row has
+ * the same _id as its snapshot row (a previous, interrupted run inserted it).
+ */
+export const insertIntoArchive = async (
+  archiveSource: LeaderboardArchiveMongoSource,
+  documents: unknown[]
+) => {
+  try {
+    await archiveSource.insert({ documents, options: { ordered: false } } as never);
+  } catch (error) {
+    if (isOnlyDuplicateErrors(error)) {
+      log(`Some rows were already archived, skipping them. Archiving continues...`);
+      return;
+    }
+    throw error;
+  }
+};
+
 export const archive = async (
   mongo: MongoSource,
   redis: RedisSource,
@@ -249,26 +291,16 @@ export const archive = async (
           });
 
           if (documents && documents.length) {
-            try {
-              await archiveSource.insert(documents);
-            } catch (error) {
-              if (
-                error instanceof BulkUpdateOperationsError && isDuplicateError(error)
-              ) {
-                log(error);
-                log(`Archiving continues...`);
-              } else {
-                throw error;
-              }
-            }
+            await insertIntoArchive(archiveSource, documents);
           }
 
-          // Remove processed snapshot entries
+          // Remove processed snapshot entries. $in is required: a plain array would be
+          // compared with _id as a whole value, match no document and remove nothing.
           const processedSnapshotIds = snapshots.map(snp => snp._id);
           await snapshotSource.remove({
             filter: {
-              _id: processedSnapshotIds,
-            }
+              _id: { $in: processedSnapshotIds },
+            },
           });
 
           inserted += snapshots.length;

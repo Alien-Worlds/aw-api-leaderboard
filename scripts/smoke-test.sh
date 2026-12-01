@@ -58,4 +58,11 @@ echo "$HEALTH" | docker exec -i "$API" node -e '
     if (health.databases?.mongo !== "OK" || health.databases?.redis !== "OK") process.exit(1);
 ' || fail "a dependency is missing or not OK"
 
+# The archive job runs against real MongoDB and Redis. A unit test cannot check that the
+# rows it removes are really removed, so run the archive for real, inside the image.
+docker cp scripts/archive-check.js "$API:/tmp/archive-check.js" || fail "could not copy archive-check.js"
+docker exec -e NODE_PATH=/var/www/api/node_modules -e MONGO_HOST=mongo -e REDIS_HOST=redis \
+    -w /var/www/api "$API" node /tmp/archive-check.js build/archive/archive-leaderboard.js ||
+    fail "the archive job did not archive every row"
+
 echo "Smoke test passed"
